@@ -1,0 +1,217 @@
+# 乡音本 2.0 后端生产编排
+
+services:
+  # -------------------------------------------
+  # 1. 业务后端 (Go + Gin + Ent ORM)
+  # -------------------------------------------
+  app-go:
+    build:
+      context: ./server-go
+      dockerfile: Dockerfile
+    container_name: xiangyinben-go
+    restart: always
+    ports:
+      - "${PORT:-8081}:8081"
+    environment:
+      - PORT=8081
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=${DATABASE_URL:-}
+      - DB_PATH=${DB_PATH:-/app/data/xiangyinben.db}
+      - PYTHON_BACKEND_URL=http://app-ai:8000/trigger_analysis
+      - JWT_SECRET=${JWT_SECRET}
+      - TENCENT_SECRET_ID=${TENCENT_SECRET_ID}
+      - TENCENT_SECRET_KEY=${TENCENT_SECRET_KEY}
+      - COS_SECRET_ID=${COS_SECRET_ID}
+      - COS_SECRET_KEY=${COS_SECRET_KEY}
+      - COS_REGION=${COS_REGION:-ap-shanghai}
+      - COS_BUCKET=${COS_BUCKET}
+    env_file:
+      - .env
+    volumes:
+      - go-data:/app/data
+    depends_on:
+      db-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://114.132.235.152:8081/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # -------------------------------------------
+  # 2. AI 触发网关 (Python FastAPI)
+  # -------------------------------------------
+  app-ai:
+    build:
+      context: ./server-python
+      dockerfile: Dockerfile
+    container_name: xiangyinben-ai
+    restart: always
+    # 不暴露端口，仅内部通信
+    environment:
+      - SERVICE_TYPE=api
+      - PORT=8000
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_BACKEND_URL=redis://redis:6379/1
+      - GO_BACKEND_URL=http://app-go:8081/api/v1/internal/callback
+      - AI_ENGINE=${AI_ENGINE:-zhipu}
+      - COZE_API_TOKEN=${COZE_API_TOKEN}
+      - COZE_WORKFLOW_ID=${COZE_WORKFLOW_ID}
+      - ARK_API_KEY=${ARK_API_KEY}
+      - ARK_ENDPOINT_ID=${ARK_ENDPOINT_ID}
+      - SEEDANCE_API_KEY=${SEEDANCE_API_KEY}
+    env_file:
+      - .env
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://114.132.235.152:8000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # -------------------------------------------
+  # 3. AI 异步工作流 (Celery Worker)
+  # -------------------------------------------
+  app-worker:
+    build:
+      context: ./server-python
+      dockerfile: Dockerfile
+    container_name: xiangyinben-worker
+    restart: always
+    # 🎯 只消费 video_generation 队列（视频生成重任务）
+    command: celery -A app.celery_app worker --loglevel=info --concurrency=${CELERY_CONCURRENCY:-1} -Q video_generation
+    environment:
+      - SERVICE_TYPE=worker
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_CONCURRENCY=${CELERY_CONCURRENCY:-1}
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_BACKEND_URL=redis://redis:6379/1
+      - GO_BACKEND_URL=http://app-go:8081/api/v1/internal/callback
+      - AI_ENGINE=${AI_ENGINE:-zhipu}
+      - COZE_API_TOKEN=${COZE_API_TOKEN}
+      - COZE_WORKFLOW_ID=${COZE_WORKFLOW_ID}
+      - ARK_API_KEY=${ARK_API_KEY}
+      - ARK_ENDPOINT_ID=${ARK_ENDPOINT_ID}
+      - SEEDANCE_API_KEY=${SEEDANCE_API_KEY}
+    env_file:
+      - .env
+    # 🎯 架构师优化：设置内存上限，防止 OOM
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - backend-net
+    healthcheck:
+      disable: true
+
+  # -------------------------------------------
+  # 3b. 轻量任务 Worker（默认队列）
+  # -------------------------------------------
+  app-worker-light:
+    build:
+      context: ./server-python
+      dockerfile: Dockerfile
+    container_name: xiangyinben-worker-light
+    restart: always
+    command: celery -A app.celery_app worker --loglevel=info --concurrency=2 -Q default
+    environment:
+      - SERVICE_TYPE=worker
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_CONCURRENCY=2
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_BACKEND_URL=redis://redis:6379/1
+      - GO_BACKEND_URL=http://app-go:8081/api/v1/internal/callback
+    env_file:
+      - .env
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    depends_on:
+      redis:
+        condition: service_started
+    networks:
+      - backend-net
+    healthcheck:
+      disable: true
+
+  # -------------------------------------------
+  # 4. 任务队列 (Redis) - 不暴露公网
+  # -------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: xiangyinben-redis
+    restart: always
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # 生产环境不建议暴露 Redis 到公网
+    # ports:
+    #   - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # -------------------------------------------
+  # 5. 核心数据库 (PostgreSQL)
+  # -------------------------------------------
+  db-postgres:
+    image: postgres:15-alpine
+    container_name: xiangyinben-db
+    restart: always
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-xiangyinben}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-xiangyinben_pass_2026}
+      - POSTGRES_DB=${POSTGRES_DB:-xiangyinben}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-xiangyinben}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+# -------------------------------------------
+# 网络配置 - 内部隔离
+# -------------------------------------------
+networks:
+  backend-net:
+    driver: bridge
+
+# -------------------------------------------
+# 数据卷 - 持久化存储
+# -------------------------------------------
+volumes:
+  go-data:
+    driver: local
+  redis-data:
+    driver: local
+  pg-data:
+    driver: local

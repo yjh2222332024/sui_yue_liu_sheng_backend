@@ -1,0 +1,29 @@
+fastapi==0.115.8
+uvicorn==0.34.0
+celery==5.4.0
+redis==5.2.1
+requests==2.32.3
+python-dotenv==1.0.1
+sniffio==1.3.1
+httpx==0.27.2
+zhipuai
+
+# LangChain LLM 调用
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-openai>=0.2.0
+
+# LangGraph 工作流引擎（Agentic Pipeline v3.0）
+langgraph>=0.4
+langgraph-checkpoint-redis>=0.1.0
+
+# 视频合成依赖
+ffmpeg-python==0.2.0
+Pillow==10.2.0
+
+# 腾讯云 COS SDK
+cos-python-sdk-v5==1.9.30
+
+# 测试依赖
+pytest==7.4.3
+pytest-cov==4.1.0
